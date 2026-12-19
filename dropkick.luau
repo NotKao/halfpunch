@@ -5,7 +5,7 @@ local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local SPEED = 15
+local SPEED = 10
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
 
