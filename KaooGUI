@@ -611,4 +611,501 @@ end
 local function removeEspEntry(plr)
 	local entry = espObjects[plr]
 	if not entry then return end
-	if entry.box then pcall(function() entry.box:Re
+	if entry.box then pcall(function() entry.box:Remove() end) end
+	if entry.nameText then pcall(function() entry.nameText:Remove() end) end
+	if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
+	espObjects[plr] = nil
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+	if plr ~= LocalPlayer then createEspEntry(plr) end
+end
+local plrAddedConn = Players.PlayerAdded:Connect(function(plr)
+	if plr ~= LocalPlayer then createEspEntry(plr) end
+end)
+local plrRemovingConn = Players.PlayerRemoving:Connect(removeEspEntry)
+
+local espConn = RunService.RenderStepped:Connect(function()
+	Camera = workspace.CurrentCamera
+	if not Camera then return end
+
+	if not FEAT.boxESP and not FEAT.nameESP and not FEAT.heatESP then
+		for _, entry in pairs(espObjects) do
+			hideEspEntry(entry)
+		end
+		return
+	end
+
+	for plr, entry in pairs(espObjects) do
+		local char = plr.Character
+		local hum  = char and char:FindFirstChildOfClass("Humanoid")
+		local hrp  = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Head"))
+
+		if not char or not hum or hum.Health <= 0 or not hrp then
+			hideEspEntry(entry)
+		else
+			-- Heat ESP (حرارة الجسم باللون الأحمر)
+			if FEAT.heatESP and entry.highlight then
+				entry.highlight.Adornee = char
+				if entry.highlight.Parent ~= char then
+					entry.highlight.Parent = char
+				end
+				entry.highlight.Enabled = true
+			elseif entry.highlight then
+				entry.highlight.Enabled = false
+			end
+
+			local rootPos, onScreen = Camera:WorldToViewportPoint(hrp.Position)
+			if not onScreen or rootPos.Z <= 0 then
+				if entry.box then entry.box.Visible = false end
+				if entry.nameText then entry.nameText.Visible = false end
+			else
+				local topPos, _    = Camera:WorldToViewportPoint(hrp.Position + Vector3.new(0, 2.8, 0))
+				local bottomPos, _ = Camera:WorldToViewportPoint(hrp.Position - Vector3.new(0, 3.2, 0))
+				local boxHeight    = math.max(math.abs(topPos.Y - bottomPos.Y), 16)
+				local boxWidth     = boxHeight * 0.6
+
+				if FEAT.boxESP and entry.box then
+					entry.box.Size     = Vector2.new(boxWidth, boxHeight)
+					entry.box.Position = Vector2.new(rootPos.X - boxWidth / 2, topPos.Y)
+					entry.box.Visible  = true
+				elseif entry.box then
+					entry.box.Visible = false
+				end
+
+				if FEAT.nameESP and entry.nameText then
+					entry.nameText.Text     = plr.DisplayName .. " (" .. plr.Name .. ")"
+					entry.nameText.Position = Vector2.new(rootPos.X, topPos.Y - 18)
+					entry.nameText.Visible  = true
+				elseif entry.nameText then
+					entry.nameText.Visible = false
+				end
+			end
+		end
+	end
+end)
+-- ======================================================
+
+local killAuraConn = RunService.Heartbeat:Connect(function()
+	if not FEAT.killAura then return end
+	local myChar = LocalPlayer.Character
+	if not myChar then return end
+
+	if not activeCtrl or activeCtrl.destroyed or activeCtrl.char ~= myChar then
+		local now = os.clock()
+		if now - lastGcScan >= 0.35 then
+			lastGcScan = now
+			activeCtrl = findLocalController(myChar)
+		end
+	end
+
+	local ctrl = activeCtrl
+	if not ctrl or ctrl.destroyed or ctrl.state == "dead" or ctrl.driving then return end
+	if not ctrl.opts or type(ctrl.opts.onHit) ~= "function" then return end
+	if myChar:GetAttribute("Unconscious") == true then return end
+
+	local myTorso   = ctrl.parts and ctrl.parts.UpperTorso
+	local leftHand  = ctrl.parts and ctrl.parts.LeftHand
+	local rightHand = ctrl.parts and ctrl.parts.RightHand
+	if not myTorso or not (leftHand or rightHand) then return end
+
+	local now       = os.clock()
+	local minSpeed  = math.max(targetCfg.MinHitSpeed or 5, 6)
+	local maxSpeed  = targetCfg.MaxHitSpeed or 90
+	local hitSpeed  = math.clamp(maxSpeed - 8, minSpeed, maxSpeed)
+	local fighters  = collectFighters(myChar)
+
+	local nearestEnemy, nearestDist = nil, FEAT.auraRange
+	for _, entry in ipairs(fighters) do
+		local dist = (entry.root.Position - myTorso.Position).Magnitude
+		if dist <= FEAT.auraRange then
+			local scoreDist = dist + (entry.unconscious and 3 or 0)
+			if not nearestEnemy or scoreDist < nearestDist then
+				nearestEnemy = entry.root
+				nearestDist  = scoreDist
+			end
+		end
+	end
+
+	local manualGuard = ctrl.input.guardLeft or ctrl.input.guardRight
+
+	if nearestEnemy and not manualGuard then
+		aimToward(ctrl, nearestEnemy.Position)
+		if now - lastSwingAt >= FEAT.auraCooldown then
+			local nextSide     = (lastSwingSide == "Left") and "Right" or "Left"
+			local fallbackSide = (nextSide      == "Left") and "Right" or "Left"
+			local chosenSide   = nil
+			if ctrl.grab and not ctrl.grab[nextSide] then
+				chosenSide = nextSide
+			elseif ctrl.grab and not ctrl.grab[fallbackSide] then
+				chosenSide = fallbackSide
+			end
+			if chosenSide then
+				ctrl.input["thrust" .. chosenSide] = true
+				lastSwingSide = chosenSide
+				lastSwingAt   = now
+			end
+		end
+	elseif not manualGuard and ctrl.input.aimTarget ~= nil then
+		ctrl.input.aimTarget = nil
+	end
+
+	local hands = {}
+	if rightHand and not (ctrl.grab and ctrl.grab.Right) then table.insert(hands, rightHand) end
+	if leftHand  and not (ctrl.grab and ctrl.grab.Left)  then table.insert(hands, leftHand)  end
+	if #hands == 0 then return end
+
+	for _, entry in ipairs(fighters) do
+		if (ctrl.climbing[entry.model] or 0) <= now then
+			local roughDist = (entry.root.Position - myTorso.Position).Magnitude
+			if roughDist <= FEAT.auraRange + 2 then
+				local cdTable = ctrl.cooldowns[entry.model]
+				if not cdTable then cdTable = {} ctrl.cooldowns[entry.model] = cdTable end
+				for _, striker in ipairs(hands) do
+					local lastHit = cdTable[striker.Name]
+					if not lastHit or (now - lastHit) >= FEAT.auraCooldown then
+						local hitPart = pickBestHitPart(entry.model, striker.Position)
+						if hitPart then
+							local delta = hitPart.Position - striker.Position
+							local dir   = delta.Magnitude > 0.01 and delta.Unit or myTorso.CFrame.LookVector
+							cdTable[striker.Name] = now
+							pcall(ctrl.opts.onHit, {
+								part      = striker,
+								target    = hitPart,
+								character = entry.model,
+								velocity  = dir * hitSpeed,
+							})
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+end)
+
+local noClipConn = RunService.Stepped:Connect(function()
+	if not FEAT.noClip then return end
+	local char = LocalPlayer.Character
+	if not char then return end
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.CanCollide = false
+		end
+	end
+end)
+
+local Window = Library:CreateWindow({
+	Title               = "Half Super",
+	Footer              = "HalfPunch | Half Super",
+	NotifySide          = "Right",
+	EnableSidebarResize = true,
+})
+
+local Tabs = {
+	Combat   = Window:AddTab("Combat",      "sword"),
+	Movement = Window:AddTab("Movement",    "zap"),
+	Power    = Window:AddTab("Power",       "activity"),
+	Visuals  = Window:AddTab("ESP",         "eye"),
+	UI       = Window:AddTab("UI Settings", "settings"),
+}
+
+local killAuraBox = Tabs.Combat:AddLeftGroupbox("Kill Aura")
+
+killAuraBox:AddToggle("killAura", {
+	Text    = "Enable Kill Aura",
+	Default = false,
+	Tooltip = "Automatically attacks nearby enemies",
+})
+killAuraBox:AddSlider("auraRange", {
+	Text     = "Range",
+	Default  = 10.5,
+	Min      = 3.0,
+	Max      = 30.0,
+	Rounding = 1,
+	Tooltip  = "Attack and detection radius",
+})
+killAuraBox:AddSlider("auraCooldown", {
+	Text     = "Attack Cooldown (s)",
+	Default  = 0.13,
+	Min      = 0.05,
+	Max      = 1.0,
+	Rounding = 2,
+	Tooltip  = "Delay between each aura hit",
+})
+killAuraBox:AddDropdown("auraTargetPart", {
+	Text    = "Priority Target Part",
+	Default = "Head",
+	Values  = { "Head", "UpperTorso", "LowerTorso" },
+	Tooltip = "Body part the aura prioritises hitting first",
+})
+
+local defenseBox = Tabs.Combat:AddRightGroupbox("Defense")
+
+defenseBox:AddToggle("autoGuard", {
+	Text    = "Auto High Guard Block",
+	Default = false,
+	Tooltip = "Automatically blocks incoming attacks with a high guard",
+})
+defenseBox:AddDivider()
+defenseBox:AddToggle("unbreakBalance", {
+	Text    = "Unbreakable Balance",
+	Default = false,
+	Tooltip = "Prevents all knockdowns and balance loss",
+})
+defenseBox:AddToggle("noWallSlam", {
+	Text    = "No Wall Slam Damage",
+	Default = false,
+	Tooltip = "Prevents wall collision damage from affecting you",
+})
+
+local flyBox = Tabs.Movement:AddLeftGroupbox("Fly")
+
+flyBox:AddToggle("fly", {
+	Text    = "Enable Fly",
+	Default = false,
+	Tooltip = "Activates the game's built-in fly system",
+})
+flyBox:AddSlider("flySpeed", {
+	Text     = "Fly Speed",
+	Default  = 45,
+	Min      = 10,
+	Max      = 300,
+	Rounding = 0,
+	Tooltip  = "Speed while flying",
+})
+
+local moveBox = Tabs.Movement:AddLeftGroupbox("Movement Boost")
+
+moveBox:AddToggle("movementBoost", {
+	Text    = "Enable Movement Boost",
+	Default = false,
+	Tooltip = "Applies speed and jump multipliers",
+})
+moveBox:AddSlider("speedMult", {
+	Text     = "Speed Multiplier",
+	Default  = 1.65,
+	Min      = 1.0,
+	Max      = 6.0,
+	Rounding = 2,
+	Tooltip  = "Multiplier applied to walk and sprint speed",
+})
+moveBox:AddSlider("jumpMult", {
+	Text     = "Jump Multiplier",
+	Default  = 1.5,
+	Min      = 1.0,
+	Max      = 6.0,
+	Rounding = 2,
+	Tooltip  = "Multiplier applied to jump velocity",
+})
+
+local airBox = Tabs.Movement:AddRightGroupbox("Air & Extras")
+
+airBox:AddToggle("airControl", {
+	Text    = "Air Control",
+	Default = false,
+	Tooltip = "Gives full directional control while airborne",
+})
+airBox:AddDivider()
+airBox:AddToggle("noClip", {
+	Text    = "No Clip",
+	Default = false,
+	Tooltip = "Walk through walls and terrain",
+})
+
+local knockupBox = Tabs.Power:AddLeftGroupbox("Custom Knockup")
+
+knockupBox:AddToggle("customKnockup", {
+	Text    = "Enable Custom Knockup",
+	Default = false,
+	Tooltip = "Modify outgoing hit power and incoming knockback",
+})
+knockupBox:AddSlider("outgoingSpeed", {
+	Text     = "Outgoing Hit Speed",
+	Default  = 90,
+	Min      = 5,
+	Max      = 300,
+	Rounding = 0,
+	Tooltip  = "Power/speed of your outgoing hits",
+})
+knockupBox:AddSlider("incomingMult", {
+	Text     = "Incoming Knockback Mult",
+	Default  = 0.2,
+	Min      = 0.0,
+	Max      = 1.0,
+	Rounding = 2,
+	Tooltip  = "0 = no knockback received, 1 = full",
+})
+
+local miscBox = Tabs.Power:AddRightGroupbox("Misc")
+
+miscBox:AddToggle("infiniteStamina", {
+	Text    = "Infinite Stamina",
+	Default = false,
+	Tooltip = "Stamina never depletes",
+})
+
+local espBox = Tabs.Visuals:AddLeftGroupbox("Player ESP")
+
+espBox:AddToggle("boxESP", {
+	Text    = "Box ESP (Behind Walls)",
+	Default = false,
+	Tooltip = "Shows a box around players through walls",
+})
+espBox:AddToggle("nameESP", {
+	Text    = "Name ESP",
+	Default = false,
+	Tooltip = "Shows player names above their heads",
+})
+espBox:AddToggle("heatESP", {
+	Text    = "Heat ESP (Red Body)",
+	Default = false,
+	Tooltip = "Highlights player bodies in bright red like heat vision",
+})
+
+local uiBox = Tabs.UI:AddLeftGroupbox("Interface")
+
+uiBox:AddToggle("showKeybinds", { Text = "Show Keybinds", Default = false })
+uiBox:AddToggle("compactUI",    { Text = "Compact UI",    Default = false })
+uiBox:AddSlider("cornerRadius", { Text = "Corner Radius", Default = 0, Min = 0, Max = 20 })
+uiBox:AddDivider()
+uiBox:AddButton({
+	Text = "Unload",
+	Func = function() Library:Unload() end,
+})
+
+SaveManager:BuildConfigSection(Tabs.UI)
+ThemeManager:ApplyToTab(Tabs.UI)
+
+Toggles.killAura:OnChanged(function(v)
+	FEAT.killAura = v
+end)
+
+Options.auraRange:OnChanged(function(v)
+	FEAT.auraRange = v
+end)
+
+Options.auraCooldown:OnChanged(function(v)
+	FEAT.auraCooldown = v
+end)
+
+Options.auraTargetPart:OnChanged(function(v)
+	FEAT.auraTargetPart = v
+end)
+
+Toggles.autoGuard:OnChanged(function(v)
+	FEAT.autoGuard = v
+	applyGuardConfig()
+end)
+
+Toggles.unbreakBalance:OnChanged(function(v)
+	FEAT.unbreakBalance = v
+	applyBalance()
+end)
+
+Toggles.noWallSlam:OnChanged(function(v)
+	FEAT.noWallSlam = v
+	applyNoWallSlam()
+end)
+
+Toggles.fly:OnChanged(function(v)
+	FEAT.fly = v
+	targetCfg.FlySpeed = FEAT.flySpeed
+	applyFly(LocalPlayer.Character)
+end)
+
+Options.flySpeed:OnChanged(function(v)
+	FEAT.flySpeed = v
+	targetCfg.FlySpeed = v
+	if FEAT.fly then applyFly(LocalPlayer.Character) end
+end)
+
+Toggles.movementBoost:OnChanged(function(v)
+	FEAT.movementBoost = v
+	applyMovement()
+end)
+
+Options.speedMult:OnChanged(function(v)
+	FEAT.speedMult = v
+	if FEAT.movementBoost then applyMovement() end
+end)
+
+Options.jumpMult:OnChanged(function(v)
+	FEAT.jumpMult = v
+	if FEAT.movementBoost then applyMovement() end
+end)
+
+Toggles.airControl:OnChanged(function(v)
+	FEAT.airControl = v
+end)
+
+Toggles.noClip:OnChanged(function(v)
+	FEAT.noClip = v
+end)
+
+Toggles.customKnockup:OnChanged(function(v)
+	FEAT.customKnockup = v
+	applyKnockupConfig()
+end)
+
+Options.outgoingSpeed:OnChanged(function(v)
+	FEAT.outgoingSpeed = v
+	if FEAT.customKnockup then applyKnockupConfig() end
+end)
+
+Options.incomingMult:OnChanged(function(v)
+	FEAT.incomingMult = v
+	if FEAT.customKnockup then applyKnockupConfig() end
+end)
+
+Toggles.infiniteStamina:OnChanged(function(v)
+	FEAT.infiniteStamina = v
+end)
+
+Toggles.boxESP:OnChanged(function(v)
+	FEAT.boxESP = v
+end)
+
+Toggles.nameESP:OnChanged(function(v)
+	FEAT.nameESP = v
+end)
+
+Toggles.heatESP:OnChanged(function(v)
+	FEAT.heatESP = v
+end)
+
+Toggles.showKeybinds:OnChanged(function(v) Library.KeybindFrame.Visible = v end)
+Toggles.compactUI:OnChanged(function(v)    Window:SetCompact(v) end)
+Options.cornerRadius:OnChanged(function(v) Window:SetCornerRadius(v) end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp then return end
+	if input.KeyCode == Enum.KeyCode.M then
+		pcall(function()
+			if Library.Toggle then
+				Library:Toggle()
+			end
+		end)
+	end
+end)
+
+env.__HPHubStop = function()
+	FEAT.killAura = false
+	FEAT.noClip   = false
+	FEAT.boxESP   = false
+	FEAT.nameESP  = false
+	FEAT.heatESP  = false
+	if killAuraConn then killAuraConn:Disconnect() end
+	if noClipConn then noClipConn:Disconnect() end
+	if espConn then espConn:Disconnect() end
+	if plrAddedConn then plrAddedConn:Disconnect() end
+	if plrRemovingConn then plrRemovingConn:Disconnect() end
+	for plr in pairs(espObjects) do
+		removeEspEntry(plr)
+	end
+end
+
+SaveManager:LoadAutoloadConfig()
+ThemeManager:LoadDefault()
+ThemeManager:ApplyTheme("Tokyo Night")
+ThemeManager:ThemeUpdate()
