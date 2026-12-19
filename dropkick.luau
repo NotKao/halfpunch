@@ -5,26 +5,15 @@ local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local SPEED = 10
+local SPEED = 20.25
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
-
-local AIM_FOOT = true            -- one random foot points forward
-local FOOT_FORWARD_AMOUNT = 0.5  -- 0 = hanging down, 1 = fully pointing forward
-local ALIGN_TORQUE = 20000       -- how strongly the leg is steered
-local ALIGN_RESPONSIVENESS = 25  -- how fast it turns
 
 local active = false
 local positionLocked = false
 local connection
 local touchConnections = {}
-local aligns = {}
 local direction = Vector3.zero
-
-local LEG_PARTS = {
-	Left = { "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "Left Leg" },
-	Right = { "RightUpperLeg", "RightLowerLeg", "RightFoot", "Right Leg" },
-}
 
 -- GUI
 local gui = Instance.new("ScreenGui")
@@ -100,27 +89,6 @@ lockButton.Activated:Connect(function()
 	end
 end)
 
--- Orientation for a leg: blends between hanging down and pointing along `dir`
-local function legOrientation(dir)
-	local right = dir:Cross(Vector3.yAxis)
-	if right.Magnitude < 0.05 then
-		right = camera.CFrame.RightVector
-	end
-	right = right.Unit
-	local upRef = right:Cross(dir)
-
-	local pointingForward = CFrame.fromMatrix(Vector3.zero, right, -dir, -upRef)
-	local hanging = CFrame.new()
-	return hanging:Lerp(pointingForward, FOOT_FORWARD_AMOUNT)
-end
-
-local function clearAligns()
-	for _, obj in ipairs(aligns) do
-		obj:Destroy()
-	end
-	table.clear(aligns)
-end
-
 local function stop()
 	active = false
 	button.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
@@ -134,8 +102,6 @@ local function stop()
 		c:Disconnect()
 	end
 	table.clear(touchConnections)
-
-	clearAligns()
 end
 
 local function hookTouch(part)
@@ -167,33 +133,6 @@ local function start()
 	end
 	table.insert(touchConnections, char.DescendantAdded:Connect(hookTouch))
 
-	-- Pick a random leg to point forward
-	local steered = {}
-	if AIM_FOOT then
-		local side = math.random(1, 2) == 1 and "Left" or "Right"
-		for _, name in ipairs(LEG_PARTS[side]) do
-			local part = char:FindFirstChild(name)
-			if part and part:IsA("BasePart") then
-				local att = Instance.new("Attachment")
-				att.Name = "DropkickAimAttachment"
-				att.Parent = part
-
-				local align = Instance.new("AlignOrientation")
-				align.Name = "DropkickAim"
-				align.Mode = Enum.OrientationAlignmentMode.OneAttachment
-				align.Attachment0 = att
-				align.RigidityEnabled = false
-				align.MaxTorque = ALIGN_TORQUE
-				align.Responsiveness = ALIGN_RESPONSIVENESS
-				align.Parent = part
-
-				table.insert(aligns, att)
-				table.insert(aligns, align)
-				table.insert(steered, align)
-			end
-		end
-	end
-
 	connection = RunService.Heartbeat:Connect(function()
 		local character = player.Character
 		local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -204,15 +143,6 @@ local function start()
 
 		local dir = LOCK_DIRECTION and direction or camera.CFrame.LookVector
 		root.AssemblyLinearVelocity = dir * SPEED
-
-		if #steered > 0 then
-			local orientation = legOrientation(dir)
-			for _, align in ipairs(steered) do
-				if align.Parent then
-					align.CFrame = orientation
-				end
-			end
-		end
 	end)
 end
 
