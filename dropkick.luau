@@ -9,7 +9,7 @@ local SPEED = 21.5
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
 
-local STAND_EXTRA_HEIGHT = 1.5     -- extra studs above a normal avatar's standing height
+local STAND_EXTRA_HEIGHT = 0.25     -- extra studs above a normal avatar's standing height
 
 local AIM_FOOT = true            -- one random foot points forward
 local FOOT_FORWARD_AMOUNT = 0.5  -- 0 = hanging down, 1 = fully pointing forward
