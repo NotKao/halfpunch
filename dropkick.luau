@@ -5,9 +5,11 @@ local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local SPEED = 23
+local SPEED = 21.5
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
+
+local STAND_EXTRA_HEIGHT = 3     -- extra studs above a normal avatar's standing height
 
 local AIM_FOOT = true            -- one random foot points forward
 local FOOT_FORWARD_AMOUNT = 0.5  -- 0 = hanging down, 1 = fully pointing forward
@@ -127,12 +129,14 @@ lockButton.Activated:Connect(function()
 	end
 end)
 
--- Make the torso stand upright once (rotates the whole ragdoll around the torso)
+-- Make the torso stand upright once, at a raised height
 standButton.Activated:Connect(function()
 	local char = player.Character
 	if not char then return end
 
 	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
 	if not torso then return end
 
 	-- Face the camera's horizontal direction
@@ -142,12 +146,27 @@ standButton.Activated:Connect(function()
 		flat = Vector3.new(0, 0, -1)
 	end
 
+	-- Work out the torso height: normal standing height + extra studs
 	local pos = torso.Position
-	local uprightCF = CFrame.lookAt(pos, pos + flat.Unit)
+	local targetY = pos.Y + STAND_EXTRA_HEIGHT -- fallback if no ground is found
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { char }
+
+	local hit = workspace:Raycast(pos, Vector3.new(0, -200, 0), params)
+	if hit and root and hum then
+		local normalHeight = hum.HipHeight + root.Size.Y / 2
+		targetY = hit.Position.Y + normalHeight + STAND_EXTRA_HEIGHT
+	end
+
+	local standPos = Vector3.new(pos.X, targetY, pos.Z)
+	local uprightCF = CFrame.lookAt(standPos, standPos + flat.Unit)
 	local delta = uprightCF * torso.CFrame:Inverse()
 
 	char:PivotTo(delta * char:GetPivot())
 	torso.AssemblyAngularVelocity = Vector3.zero
+	torso.AssemblyLinearVelocity = Vector3.zero
 end)
 
 -- Orientation for a leg: blends between hanging down and pointing along `dir`
