@@ -5,11 +5,9 @@ local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local SPEED = 21.5
+local SPEED = 23
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
-
-local STAND_EXTRA_HEIGHT = 0.05     -- extra studs above a normal avatar's standing height
 
 local AIM_FOOT = true            -- one random foot points forward
 local FOOT_FORWARD_AMOUNT = 0.5  -- 0 = hanging down, 1 = fully pointing forward
@@ -80,39 +78,12 @@ lockPadding.PaddingTop = UDim.new(0, 4)
 lockPadding.PaddingBottom = UDim.new(0, 4)
 lockPadding.Parent = lockButton
 
--- Stand button (fires once per press)
-local standButton = Instance.new("TextButton")
-standButton.Name = "StandTorso"
-standButton.Text = "Stand"
-standButton.Size = UDim2.new(0, 48, 0, 48)
-standButton.BackgroundColor3 = Color3.fromRGB(60, 120, 200)
-standButton.TextColor3 = Color3.new(1, 1, 1)
-standButton.TextScaled = true
-standButton.Font = Enum.Font.GothamBold
-standButton.AutoButtonColor = true
-standButton.Parent = gui
-
-local standCorner = Instance.new("UICorner")
-standCorner.CornerRadius = UDim.new(1, 0)
-standCorner.Parent = standButton
-
-local standPadding = Instance.new("UIPadding")
-standPadding.PaddingLeft = UDim.new(0, 6)
-standPadding.PaddingRight = UDim.new(0, 6)
-standPadding.PaddingTop = UDim.new(0, 6)
-standPadding.PaddingBottom = UDim.new(0, 6)
-standPadding.Parent = standButton
-
--- Keep the lock and stand buttons attached to Dropkick
+-- Keep the lock button attached to Dropkick
 local function updateAttachedPositions()
 	local p = button.Position
 	lockButton.Position = UDim2.new(
 		p.X.Scale, p.X.Offset + 50,
 		p.Y.Scale, p.Y.Offset - 10
-	)
-	standButton.Position = UDim2.new(
-		p.X.Scale, p.X.Offset + 8,
-		p.Y.Scale, p.Y.Offset + 72
 	)
 end
 updateAttachedPositions()
@@ -127,46 +98,6 @@ lockButton.Activated:Connect(function()
 		lockButton.Text = "🔓"
 		lockButton.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
 	end
-end)
-
--- Make the torso stand upright once, at a raised height
-standButton.Activated:Connect(function()
-	local char = player.Character
-	if not char then return end
-
-	local torso = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
-	local root = char:FindFirstChild("HumanoidRootPart")
-	local hum = char:FindFirstChildOfClass("Humanoid")
-	if not torso then return end
-
-	-- Face the camera's horizontal direction
-	local look = camera.CFrame.LookVector
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 0.01 then
-		flat = Vector3.new(0, 0, -1)
-	end
-
-	-- Work out the torso height: normal standing height + extra studs
-	local pos = torso.Position
-	local targetY = pos.Y + STAND_EXTRA_HEIGHT -- fallback if no ground is found
-
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { char }
-
-	local hit = workspace:Raycast(pos, Vector3.new(0, -200, 0), params)
-	if hit and root and hum then
-		local normalHeight = hum.HipHeight + root.Size.Y / 2
-		targetY = hit.Position.Y + normalHeight + STAND_EXTRA_HEIGHT
-	end
-
-	local standPos = Vector3.new(pos.X, targetY, pos.Z)
-	local uprightCF = CFrame.lookAt(standPos, standPos + flat.Unit)
-	local delta = uprightCF * torso.CFrame:Inverse()
-
-	char:PivotTo(delta * char:GetPivot())
-	torso.AssemblyAngularVelocity = Vector3.zero
-	torso.AssemblyLinearVelocity = Vector3.zero
 end)
 
 -- Orientation for a leg: blends between hanging down and pointing along `dir`
