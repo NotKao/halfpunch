@@ -3,6 +3,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Lighting = game:GetService("Lighting")
 local SoundService = game:GetService("SoundService")
+local ContentProvider = game:GetService("ContentProvider")
 
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
@@ -18,17 +19,26 @@ local TORSO_LEAN_AMOUNT = 1      -- 0 = upright, 1 = fully leaned back
 local ALIGN_TORQUE = 20000       -- how strongly parts are steered
 local ALIGN_RESPONSIVENESS = 25  -- how fast they turn
 
+-- Hit detection
+local HIT_PADDING = 1              -- extra studs around each part so fast parts don't skip through
+local INCLUDE_ACCESSORIES = true   -- hats, hair, backpacks etc. also count
+
 -- Hit-stop (freeze + washed-out screen, then instant cut back to normal)
 local HITSTOP_ENABLED = true
-local FREEZE_TIME = 0.6          -- seconds everyone is frozen and the screen is washed out
+local FREEZE_TIME = 0.6          -- seconds everyone is frozen (used if not matching the sound)
 local WASH_BRIGHTNESS = 0.5      -- higher = brighter
 local WASH_CONTRAST = -0.15      -- lower = flatter, more washed out
 local WASH_SATURATION = -0.1     -- lower = less color
 
--- Sounds: your Roblox sound ID numbers (0 = no sound)
-local HIT_SOUND_ID = 81202220081219           -- plays when you hit a player (freeze starts)
-local RELEASE_SOUND_ID = 18694762392       -- plays when everything cuts back to normal
+-- Sounds
+local HIT_SOUND_ID = 81202220081219
+local RELEASE_SOUND_ID = 18694762392
 local SOUND_VOLUME = 1
+
+local MATCH_FREEZE_TO_HIT_SOUND = true -- freeze lasts as long as the hit sound
+local MIN_FREEZE = 0.25
+local MAX_FREEZE = 1.5
+local RELEASE_LEAD = 0 -- seconds the release sound plays BEFORE the cut (try 0.05)
 
 local active = false
 local positionLocked = false
@@ -62,6 +72,18 @@ end
 
 local hitSound = makeSound(HIT_SOUND_ID)
 local releaseSound = makeSound(RELEASE_SOUND_ID)
+
+-- Preload so there's no delay on the first hit
+task.spawn(function()
+	local list = {}
+	if hitSound then table.insert(list, hitSound) end
+	if releaseSound then table.insert(list, releaseSound) end
+	if #list > 0 then
+		pcall(function()
+			ContentProvider:PreloadAsync(list)
+		end)
+	end
+end)
 
 -- GUI
 local gui = Instance.new("ScreenGui")
@@ -194,12 +216,22 @@ local function hitStop()
 		hitSound:Play()
 	end
 
-	task.wait(FREEZE_TIME)
+	-- Freeze length: match the hit sound, or fall back to FREEZE_TIME
+	local freeze = FREEZE_TIME
+	if MATCH_FREEZE_TO_HIT_SOUND and hitSound and hitSound.IsLoaded and hitSound.TimeLength > 0 then
+		freeze = math.clamp(hitSound.TimeLength, MIN_FREEZE, MAX_FREEZE)
+	end
+
+	task.wait(math.max(freeze - RELEASE_LEAD, 0))
+	if releaseSound then
+		releaseSound:Play()
+	end
+	task.wait(RELEASE_LEAD)
 
 	-- Instant cut back to normal: screen and everyone unfreeze together
 	washout.Enabled = false
-	if releaseSound then
-		releaseSound:Play()
+	if hitSound then
+		hitSound:Stop()
 	end
 
 	hold:Disconnect()
@@ -252,44 +284,48 @@ local function stop()
 	clearAligns()
 end
 
--- Touch-based hit detection (only feet and head count)
-local HIT_PARTS = {
-	Head = true,
-	LeftFoot = true,
-	RightFoot = true,
-	["Left Leg"] = true,  -- R6 has no feet, so the legs count instead
-	["Right Leg"] = true,
-}
-
-local function isAccessoryPart(part)
-	return part:FindFirstAncestorOfClass("Accessory") ~= nil
-end
-
-local overlapParams = OverlapParams.new()
-
 local function hookTouch(part)
 	if not part:IsA("BasePart") then return end
-	if not HIT_PARTS[part.Name] then return end -- only head/feet can hit
-	if isAccessoryPart(part) then return end
 
 	table.insert(touchConnections, part.Touched:Connect(function(hit)
 		if not active then return end
-		if isAccessoryPart(hit) then return end
-		if not hit.CanCollide then return end
 
 		local model = hit:FindFirstAncestorOfClass("Model")
 		local otherPlayer = model and Players:GetPlayerFromCharacter(model)
-		if not otherPlayer or otherPlayer == player then return end
 
-		-- Confirm the two parts are really overlapping, not just grazing
-		local overlapping = workspace:GetPartsInPart(part, overlapParams)
-		if not table.find(overlapping, hit) then return end
-
-		stop()
-		if HITSTOP_ENABLED then
-			task.spawn(hitStop)
+		if otherPlayer and otherPlayer ~= player then
+			stop()
+			if HITSTOP_ENABLED then
+				task.spawn(hitStop)
+			end
 		end
 	end))
+end
+
+-- Checks every part of my character for overlap with other players
+local function checkHit(char)
+	local targets = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			table.insert(targets, plr.Character)
+		end
+	end
+	if #targets == 0 then return false end
+
+	local params = OverlapParams.new()
+	params.FilterType = Enum.RaycastFilterType.Include
+	params.FilterDescendantsInstances = targets
+
+	for _, part in ipairs(char:GetDescendants()) do
+		if part:IsA("BasePart")
+			and (INCLUDE_ACCESSORIES or not part:FindFirstAncestorOfClass("Accessory")) then
+			local size = part.Size + Vector3.one * HIT_PADDING
+			if #workspace:GetPartBoundsInBox(part.CFrame, size, params) > 0 then
+				return true
+			end
+		end
+	end
+	return false
 end
 
 local function createAlign(part)
@@ -319,7 +355,7 @@ local function start()
 	button.BackgroundColor3 = Color3.fromRGB(50, 180, 80)
 	direction = camera.CFrame.LookVector
 
-	-- Stop when my head or feet touch another player
+	-- Stop when any part of my character touches another player
 	for _, part in ipairs(char:GetDescendants()) do
 		hookTouch(part)
 	end
@@ -357,6 +393,15 @@ local function start()
 
 		local dir = LOCK_DIRECTION and direction or camera.CFrame.LookVector
 		root.AssemblyLinearVelocity = dir * SPEED
+
+		-- Full-body overlap check (catches fast hands, arms, etc.)
+		if checkHit(character) then
+			stop()
+			if HITSTOP_ENABLED then
+				task.spawn(hitStop)
+			end
+			return
+		end
 
 		local full = forwardOrientation(dir)
 
