@@ -34,17 +34,10 @@ local EXCLUDED_PARTS = {
 
 -- Hit-stop (freeze + washed-out screen, then instant cut back to normal)
 local HITSTOP_ENABLED = true
-local FREEZE_SELF_CLIENT_SIDE = true -- you freeze ONLY on your screen (frozen camera + frozen copy of you). Your real character is never anchored/paused, so others don't see you freeze
-local PIN_SELF_DURING_FREEZE = true  -- keeps your real character at the exact hit spot during the freeze
 local FREEZE_TIME = 0.6          -- seconds everyone is frozen (used if not matching the sound)
 local WASH_BRIGHTNESS = 0.5      -- higher = brighter
 local WASH_CONTRAST = -0.15      -- lower = flatter, more washed out
 local WASH_SATURATION = -0.1     -- lower = less color
-
--- Post-freeze drift (a small slide from the hit spot that fades out, then control is yours again)
-local POST_FREEZE_DRIFT = true
-local DRIFT_START_FRACTION = 0.15 -- starting drift speed as a fraction of SPEED (0.15 = 24 studs/sec). Higher = longer slide
-local DRIFT_TIME = 0.5            -- seconds for the drift to fade to 0
 
 -- Sounds
 local HIT_SOUND_ID = 81202220081219
@@ -63,7 +56,6 @@ local connection
 local touchConnections = {}
 local aligns = {}
 local direction = Vector3.zero
-local lastDir = Vector3.zero -- direction I was travelling the moment before the hit
 
 local LEG_PARTS = {
 	"LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
@@ -185,190 +177,40 @@ lockButton.Activated:Connect(function()
 	end
 end)
 
--- Freezes ONLY my own view: frozen camera + a frozen local copy of my character.
--- My real character is never anchored and its animations are never paused.
--- It is pinned to the hit spot (position + zero velocity every physics step)
--- so the hit's knockback can't carry me away while frozen.
--- Returns a function that undoes everything.
-local function freezeSelfClientSide()
-	local char = player.Character
-	if not char then
-		return function() end
-	end
-
-	local root = char:FindFirstChild("HumanoidRootPart")
-	local pinCF = root and root.CFrame
-
-	-- Kill all momentum right now
-	if root then
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
-
-	-- Pin the real character to the hit spot
-	local pinSteppedConn, pinHeartbeatConn
-	if PIN_SELF_DURING_FREEZE and root and pinCF then
-		local function pin()
-			if root.Parent then
-				root.AssemblyLinearVelocity = Vector3.zero
-				root.AssemblyAngularVelocity = Vector3.zero
-				root.CFrame = pinCF
-			end
-		end
-		pinSteppedConn = RunService.Stepped:Connect(pin)
-		pinHeartbeatConn = RunService.Heartbeat:Connect(pin)
-	end
-
-	-- Freeze the camera
-	local savedCamType = camera.CameraType
-	local savedCamCF = camera.CFrame
-	camera.CameraType = Enum.CameraType.Scriptable
-	camera.CFrame = savedCamCF
-
-	-- Frozen local-only copy of me
-	local ghost
-	local wasArchivable = char.Archivable
-	char.Archivable = true
-	ghost = char:Clone()
-	char.Archivable = wasArchivable
-
-	if ghost then
-		for _, d in ipairs(ghost:GetDescendants()) do
-			if d:IsA("LuaSourceContainer") then
-				d:Destroy()
-			elseif d:IsA("BasePart") then
-				d.Anchored = true
-				d.CanCollide = false
-				d.CanTouch = false
-				d.CanQuery = false
-			end
-		end
-		local ghostHum = ghost:FindFirstChildOfClass("Humanoid")
-		if ghostHum then
-			ghostHum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
-		end
-		ghost.Parent = workspace
-	end
-
-	-- Hide my real character on my screen only (LocalTransparencyModifier never replicates)
-	local savedLTM = {}
-	for _, d in ipairs(char:GetDescendants()) do
-		if d:IsA("BasePart") then
-			savedLTM[d] = d.LocalTransparencyModifier
-		end
-	end
-
-	local hold = RunService.RenderStepped:Connect(function()
-		camera.CFrame = savedCamCF
-		for part in pairs(savedLTM) do
-			if part.Parent then
-				part.LocalTransparencyModifier = 1
-			end
-		end
-	end)
-
-	return function()
-		hold:Disconnect()
-
-		if pinSteppedConn then pinSteppedConn:Disconnect() end
-		if pinHeartbeatConn then pinHeartbeatConn:Disconnect() end
-		if root and root.Parent then
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-		end
-
-		for part, value in pairs(savedLTM) do
-			if part.Parent then
-				part.LocalTransparencyModifier = value
-			end
-		end
-
-		if ghost then
-			ghost:Destroy()
-		end
-
-		if savedCamType == Enum.CameraType.Scriptable then
-			camera.CameraType = Enum.CameraType.Custom
-		else
-			camera.CameraType = savedCamType
-		end
-	end
-end
-
--- Right after unfreezing: a small slide from the hit spot in the direction I was
--- travelling, fading smoothly to 0, then control goes back to normal.
--- Gravity (Y) is left alone. Starting a new dropkick cancels the drift immediately.
-local function driftSelf(travelDir)
-	local char = player.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root then return end
-
-	-- Horizontal direction only, so looking up/down doesn't launch you
-	local flat = Vector3.new(travelDir.X, 0, travelDir.Z)
-	if flat.Magnitude < 0.05 then return end
-	flat = flat.Unit
-
-	local startSpeed = SPEED * DRIFT_START_FRACTION
-	local startTime = os.clock()
-	local conn
-	conn = RunService.Heartbeat:Connect(function()
-		local t = (os.clock() - startTime) / DRIFT_TIME
-		if active or not root.Parent or t >= 1 then
-			conn:Disconnect()
-			return
-		end
-
-		local speed = startSpeed * (1 - t) -- fades out linearly
-		local v = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = flat * speed + Vector3.new(0, v.Y, 0)
-		root.AssemblyAngularVelocity = Vector3.zero
-	end)
-end
-
--- ULTRAKILL-style hit-stop: freeze everyone else (locally) + washed-out screen, then instant cut back
+-- ULTRAKILL-style hit-stop: freeze everyone + washed-out screen, then instant cut back
 local function hitStop()
 	if hitStopping then return end
 	hitStopping = true
-
-	local hitDir = lastDir -- remember which way I was travelling when I hit
 
 	local savedAnchored = {}
 	local savedCFrames = {}
 	local savedTracks = {}
 
-	-- Freeze every OTHER player's character on my screen only
+	-- Freeze every player's character (client-side only)
 	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= player then
-			local char = plr.Character
-			if char then
-				for _, d in ipairs(char:GetDescendants()) do
-					if d:IsA("BasePart") then
-						savedAnchored[d] = d.Anchored
-						savedCFrames[d] = d.CFrame
-						d.Anchored = true
-					end
+		local char = plr.Character
+		if char then
+			for _, d in ipairs(char:GetDescendants()) do
+				if d:IsA("BasePart") then
+					savedAnchored[d] = d.Anchored
+					savedCFrames[d] = d.CFrame
+					d.Anchored = true
 				end
+			end
 
-				-- Pause their animations on my screen too
-				local hum = char:FindFirstChildOfClass("Humanoid")
-				local animator = hum and hum:FindFirstChildOfClass("Animator")
-				if animator then
-					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-						savedTracks[track] = track.Speed
-						track:AdjustSpeed(0)
-					end
+			-- Pause animations too
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			local animator = hum and hum:FindFirstChildOfClass("Animator")
+			if animator then
+				for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+					savedTracks[track] = track.Speed
+					track:AdjustSpeed(0)
 				end
 			end
 		end
 	end
 
-	-- Freeze myself on my screen only (camera + frozen copy), pinned to the hit spot
-	local restoreSelf
-	if FREEZE_SELF_CLIENT_SIDE then
-		restoreSelf = freezeSelfClientSide()
-	end
-
-	-- Hold everyone else in place in case network updates try to move them
+	-- Hold everyone in place in case network updates try to move them
 	local hold = RunService.RenderStepped:Connect(function()
 		for part, cf in pairs(savedCFrames) do
 			if part.Parent then
@@ -399,14 +241,6 @@ local function hitStop()
 	washout.Enabled = false
 	if hitSound then
 		hitSound:Stop()
-	end
-
-	if restoreSelf then
-		restoreSelf()
-	end
-
-	if POST_FREEZE_DRIFT then
-		driftSelf(hitDir)
 	end
 
 	hold:Disconnect()
@@ -568,7 +402,6 @@ local function start()
 		end
 
 		local dir = LOCK_DIRECTION and direction or camera.CFrame.LookVector
-		lastDir = dir
 		root.AssemblyLinearVelocity = dir * SPEED
 
 		-- Body overlap check (everything except hands/arms)
