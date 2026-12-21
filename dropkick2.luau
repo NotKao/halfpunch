@@ -32,19 +32,17 @@ local EXCLUDED_PARTS = {
 	["Left Arm"] = true, ["Right Arm"] = true,
 }
 
+-- Other players' bodies stop colliding with me on my screen only while dashing and
+-- during the freeze, so a hit can't physically knock me away. Restored right after.
+local NO_PUSH_FROM_PLAYERS = true
+
 -- Hit-stop (freeze + washed-out screen, then instant cut back to normal)
 local HITSTOP_ENABLED = true
 local FREEZE_SELF_CLIENT_SIDE = true -- you freeze ONLY on your screen (frozen camera + frozen copy of you). Your real character is never anchored/paused, so others don't see you freeze
-local PIN_SELF_DURING_FREEZE = true  -- keeps your real character at the exact hit spot during the freeze
 local FREEZE_TIME = 0.6          -- seconds everyone is frozen (used if not matching the sound)
 local WASH_BRIGHTNESS = 0.5      -- higher = brighter
 local WASH_CONTRAST = -0.15      -- lower = flatter, more washed out
 local WASH_SATURATION = -0.1     -- lower = less color
-
--- Post-freeze drift (a small slide from the hit spot that fades out, then control is yours again)
-local POST_FREEZE_DRIFT = true
-local DRIFT_START_FRACTION = 0.15 -- starting drift speed as a fraction of SPEED (0.15 = 24 studs/sec). Higher = longer slide
-local DRIFT_TIME = 0.5            -- seconds for the drift to fade to 0
 
 -- Sounds
 local HIT_SOUND_ID = 81202220081219
@@ -63,7 +61,8 @@ local connection
 local touchConnections = {}
 local aligns = {}
 local direction = Vector3.zero
-local lastDir = Vector3.zero -- direction I was travelling the moment before the hit
+
+local savedCollide = {} -- other players' parts -> original CanCollide
 
 local LEG_PARTS = {
 	"LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
@@ -185,10 +184,42 @@ lockButton.Activated:Connect(function()
 	end
 end)
 
+-- Other players' bodies stop colliding with me (local only), so a hit can't knock me away
+local function disableOthersCollision()
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player and plr.Character then
+			for _, d in ipairs(plr.Character:GetDescendants()) do
+				if d:IsA("BasePart") and savedCollide[d] == nil then
+					savedCollide[d] = d.CanCollide
+					d.CanCollide = false
+				end
+			end
+		end
+	end
+end
+
+local function restoreOthersCollision()
+	for part, value in pairs(savedCollide) do
+		if part.Parent then
+			part.CanCollide = value
+		end
+	end
+	table.clear(savedCollide)
+end
+
+-- Sets my speed to 0 immediately (velocity only, no position changes)
+local function zeroSpeed()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+end
+
 -- Freezes ONLY my own view: frozen camera + a frozen local copy of my character.
--- My real character is never anchored and its animations are never paused.
--- It is pinned to the hit spot (position + zero velocity every physics step)
--- so the hit's knockback can't carry me away while frozen.
+-- My real character is never anchored, never moved, and its animations are never
+-- paused. Its velocity is simply held at 0 during the freeze.
 -- Returns a function that undoes everything.
 local function freezeSelfClientSide()
 	local char = player.Character
@@ -197,27 +228,11 @@ local function freezeSelfClientSide()
 	end
 
 	local root = char:FindFirstChild("HumanoidRootPart")
-	local pinCF = root and root.CFrame
 
-	-- Kill all momentum right now
-	if root then
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.AssemblyAngularVelocity = Vector3.zero
-	end
-
-	-- Pin the real character to the hit spot
-	local pinSteppedConn, pinHeartbeatConn
-	if PIN_SELF_DURING_FREEZE and root and pinCF then
-		local function pin()
-			if root.Parent then
-				root.AssemblyLinearVelocity = Vector3.zero
-				root.AssemblyAngularVelocity = Vector3.zero
-				root.CFrame = pinCF
-			end
-		end
-		pinSteppedConn = RunService.Stepped:Connect(pin)
-		pinHeartbeatConn = RunService.Heartbeat:Connect(pin)
-	end
+	-- Speed to 0 right now, and keep it at 0 for the whole freeze
+	zeroSpeed()
+	local zeroSteppedConn = RunService.Stepped:Connect(zeroSpeed)
+	local zeroHeartbeatConn = RunService.Heartbeat:Connect(zeroSpeed)
 
 	-- Freeze the camera
 	local savedCamType = camera.CameraType
@@ -269,13 +284,9 @@ local function freezeSelfClientSide()
 
 	return function()
 		hold:Disconnect()
-
-		if pinSteppedConn then pinSteppedConn:Disconnect() end
-		if pinHeartbeatConn then pinHeartbeatConn:Disconnect() end
-		if root and root.Parent then
-			root.AssemblyLinearVelocity = Vector3.zero
-			root.AssemblyAngularVelocity = Vector3.zero
-		end
+		zeroSteppedConn:Disconnect()
+		zeroHeartbeatConn:Disconnect()
+		zeroSpeed()
 
 		for part, value in pairs(savedLTM) do
 			if part.Parent then
@@ -295,42 +306,10 @@ local function freezeSelfClientSide()
 	end
 end
 
--- Right after unfreezing: a small slide from the hit spot in the direction I was
--- travelling, fading smoothly to 0, then control goes back to normal.
--- Gravity (Y) is left alone. Starting a new dropkick cancels the drift immediately.
-local function driftSelf(travelDir)
-	local char = player.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root then return end
-
-	-- Horizontal direction only, so looking up/down doesn't launch you
-	local flat = Vector3.new(travelDir.X, 0, travelDir.Z)
-	if flat.Magnitude < 0.05 then return end
-	flat = flat.Unit
-
-	local startSpeed = SPEED * DRIFT_START_FRACTION
-	local startTime = os.clock()
-	local conn
-	conn = RunService.Heartbeat:Connect(function()
-		local t = (os.clock() - startTime) / DRIFT_TIME
-		if active or not root.Parent or t >= 1 then
-			conn:Disconnect()
-			return
-		end
-
-		local speed = startSpeed * (1 - t) -- fades out linearly
-		local v = root.AssemblyLinearVelocity
-		root.AssemblyLinearVelocity = flat * speed + Vector3.new(0, v.Y, 0)
-		root.AssemblyAngularVelocity = Vector3.zero
-	end)
-end
-
 -- ULTRAKILL-style hit-stop: freeze everyone else (locally) + washed-out screen, then instant cut back
 local function hitStop()
 	if hitStopping then return end
 	hitStopping = true
-
-	local hitDir = lastDir -- remember which way I was travelling when I hit
 
 	local savedAnchored = {}
 	local savedCFrames = {}
@@ -362,7 +341,7 @@ local function hitStop()
 		end
 	end
 
-	-- Freeze myself on my screen only (camera + frozen copy), pinned to the hit spot
+	-- Freeze myself on my screen only (camera + frozen copy), speed held at 0
 	local restoreSelf
 	if FREEZE_SELF_CLIENT_SIDE then
 		restoreSelf = freezeSelfClientSide()
@@ -405,10 +384,6 @@ local function hitStop()
 		restoreSelf()
 	end
 
-	if POST_FREEZE_DRIFT then
-		driftSelf(hitDir)
-	end
-
 	hold:Disconnect()
 	for part, wasAnchored in pairs(savedAnchored) do
 		if part.Parent then
@@ -419,6 +394,11 @@ local function hitStop()
 		pcall(function()
 			track:AdjustSpeed(speed)
 		end)
+	end
+
+	-- Other players get their collisions back (unless a new dropkick already started)
+	if not active then
+		restoreOthersCollision()
 	end
 
 	hitStopping = false
@@ -442,7 +422,8 @@ local function clearAligns()
 	table.clear(aligns)
 end
 
-local function stop()
+-- keepNoCollide = true when a hit-stop is about to run (it restores collisions itself)
+local function stop(keepNoCollide)
 	active = false
 	button.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
 
@@ -457,6 +438,19 @@ local function stop()
 	table.clear(touchConnections)
 
 	clearAligns()
+
+	if not keepNoCollide then
+		restoreOthersCollision()
+	end
+end
+
+-- Called the moment I hit someone: speed to 0 instantly, then the hit-stop
+local function onHit()
+	zeroSpeed()
+	stop(HITSTOP_ENABLED)
+	if HITSTOP_ENABLED then
+		task.spawn(hitStop)
+	end
 end
 
 local function hookTouch(part)
@@ -469,10 +463,7 @@ local function hookTouch(part)
 		local otherPlayer = model and Players:GetPlayerFromCharacter(model)
 
 		if otherPlayer and otherPlayer ~= player then
-			stop()
-			if HITSTOP_ENABLED then
-				task.spawn(hitStop)
-			end
+			onHit()
 		end
 	end))
 end
@@ -567,16 +558,16 @@ local function start()
 			return
 		end
 
+		if NO_PUSH_FROM_PLAYERS then
+			disableOthersCollision()
+		end
+
 		local dir = LOCK_DIRECTION and direction or camera.CFrame.LookVector
-		lastDir = dir
 		root.AssemblyLinearVelocity = dir * SPEED
 
 		-- Body overlap check (everything except hands/arms)
 		if checkHit(character) then
-			stop()
-			if HITSTOP_ENABLED then
-				task.spawn(hitStop)
-			end
+			onHit()
 			return
 		end
 
