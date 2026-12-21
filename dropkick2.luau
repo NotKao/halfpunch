@@ -23,6 +23,15 @@ local ALIGN_RESPONSIVENESS = 25  -- how fast they turn
 local HIT_PADDING = 1              -- extra studs around each part so fast parts don't skip through
 local INCLUDE_ACCESSORIES = true   -- hats, hair, backpacks etc. also count
 
+-- Parts of MY character that can NOT trigger a hit (hands and arms)
+local EXCLUDED_PARTS = {
+	-- R15
+	LeftUpperArm = true, LeftLowerArm = true, LeftHand = true,
+	RightUpperArm = true, RightLowerArm = true, RightHand = true,
+	-- R6
+	["Left Arm"] = true, ["Right Arm"] = true,
+}
+
 -- Hit-stop (freeze + washed-out screen, then instant cut back to normal)
 local HITSTOP_ENABLED = true
 local FREEZE_TIME = 0.6          -- seconds everyone is frozen (used if not matching the sound)
@@ -285,7 +294,7 @@ local function stop()
 end
 
 local function hookTouch(part)
-	if not part:IsA("BasePart") then return end
+	if not part:IsA("BasePart") or EXCLUDED_PARTS[part.Name] then return end
 
 	table.insert(touchConnections, part.Touched:Connect(function(hit)
 		if not active then return end
@@ -302,7 +311,7 @@ local function hookTouch(part)
 	end))
 end
 
--- Checks every part of my character for overlap with other players
+-- Checks my character's parts (except hands/arms) for overlap with other players
 local function checkHit(char)
 	local targets = {}
 	for _, plr in ipairs(Players:GetPlayers()) do
@@ -318,6 +327,7 @@ local function checkHit(char)
 
 	for _, part in ipairs(char:GetDescendants()) do
 		if part:IsA("BasePart")
+			and not EXCLUDED_PARTS[part.Name]
 			and (INCLUDE_ACCESSORIES or not part:FindFirstAncestorOfClass("Accessory")) then
 			local size = part.Size + Vector3.one * HIT_PADDING
 			if #workspace:GetPartBoundsInBox(part.CFrame, size, params) > 0 then
@@ -355,7 +365,7 @@ local function start()
 	button.BackgroundColor3 = Color3.fromRGB(50, 180, 80)
 	direction = camera.CFrame.LookVector
 
-	-- Stop when any part of my character touches another player
+	-- Stop when any non-excluded part of my character touches another player
 	for _, part in ipairs(char:GetDescendants()) do
 		hookTouch(part)
 	end
@@ -394,7 +404,7 @@ local function start()
 		local dir = LOCK_DIRECTION and direction or camera.CFrame.LookVector
 		root.AssemblyLinearVelocity = dir * SPEED
 
-		-- Full-body overlap check (catches fast hands, arms, etc.)
+		-- Body overlap check (everything except hands/arms)
 		if checkHit(character) then
 			stop()
 			if HITSTOP_ENABLED then
