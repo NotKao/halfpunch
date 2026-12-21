@@ -7,7 +7,7 @@ local SoundService = game:GetService("SoundService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local SPEED = 30
+local SPEED = 160
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
 
@@ -252,20 +252,42 @@ local function stop()
 	clearAligns()
 end
 
+-- Touch-based hit detection (only feet and head count)
+local HIT_PARTS = {
+	Head = true,
+	LeftFoot = true,
+	RightFoot = true,
+	["Left Leg"] = true,  -- R6 has no feet, so the legs count instead
+	["Right Leg"] = true,
+}
+
+local function isAccessoryPart(part)
+	return part:FindFirstAncestorOfClass("Accessory") ~= nil
+end
+
+local overlapParams = OverlapParams.new()
+
 local function hookTouch(part)
 	if not part:IsA("BasePart") then return end
+	if not HIT_PARTS[part.Name] then return end -- only head/feet can hit
+	if isAccessoryPart(part) then return end
 
 	table.insert(touchConnections, part.Touched:Connect(function(hit)
 		if not active then return end
+		if isAccessoryPart(hit) then return end
+		if not hit.CanCollide then return end
 
 		local model = hit:FindFirstAncestorOfClass("Model")
 		local otherPlayer = model and Players:GetPlayerFromCharacter(model)
+		if not otherPlayer or otherPlayer == player then return end
 
-		if otherPlayer and otherPlayer ~= player then
-			stop()
-			if HITSTOP_ENABLED then
-				task.spawn(hitStop)
-			end
+		-- Confirm the two parts are really overlapping, not just grazing
+		local overlapping = workspace:GetPartsInPart(part, overlapParams)
+		if not table.find(overlapping, hit) then return end
+
+		stop()
+		if HITSTOP_ENABLED then
+			task.spawn(hitStop)
 		end
 	end))
 end
@@ -297,7 +319,7 @@ local function start()
 	button.BackgroundColor3 = Color3.fromRGB(50, 180, 80)
 	direction = camera.CFrame.LookVector
 
-	-- Stop when any part of my character touches another player
+	-- Stop when my head or feet touch another player
 	for _, part in ipairs(char:GetDescendants()) do
 		hookTouch(part)
 	end
