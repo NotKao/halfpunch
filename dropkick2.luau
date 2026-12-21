@@ -34,6 +34,7 @@ local EXCLUDED_PARTS = {
 
 -- Hit-stop (freeze + washed-out screen, then instant cut back to normal)
 local HITSTOP_ENABLED = true
+local FREEZE_SELF_CLIENT_SIDE = true -- you freeze ONLY on your screen (frozen camera + frozen copy of you). Your real character is never anchored/paused, so others don't see you freeze
 local FREEZE_TIME = 0.6          -- seconds everyone is frozen (used if not matching the sound)
 local WASH_BRIGHTNESS = 0.5      -- higher = brighter
 local WASH_CONTRAST = -0.15      -- lower = flatter, more washed out
@@ -177,7 +178,93 @@ lockButton.Activated:Connect(function()
 	end
 end)
 
--- ULTRAKILL-style hit-stop: freeze everyone + washed-out screen, then instant cut back
+-- Freezes ONLY my own view: frozen camera + a frozen local copy of my character.
+-- My real character is never anchored and its animations are never paused,
+-- so nothing about the freeze replicates to other players.
+-- Returns a function that undoes everything.
+local function freezeSelfClientSide()
+	local char = player.Character
+	if not char then
+		return function() end
+	end
+
+	-- The dropkick push ends on hit; stop my real character normally (no anchoring)
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if root then
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end
+
+	-- Freeze the camera
+	local savedCamType = camera.CameraType
+	local savedCamCF = camera.CFrame
+	camera.CameraType = Enum.CameraType.Scriptable
+	camera.CFrame = savedCamCF
+
+	-- Frozen local-only copy of me
+	local ghost
+	local wasArchivable = char.Archivable
+	char.Archivable = true
+	ghost = char:Clone()
+	char.Archivable = wasArchivable
+
+	if ghost then
+		for _, d in ipairs(ghost:GetDescendants()) do
+			if d:IsA("LuaSourceContainer") then
+				d:Destroy()
+			elseif d:IsA("BasePart") then
+				d.Anchored = true
+				d.CanCollide = false
+				d.CanTouch = false
+				d.CanQuery = false
+			end
+		end
+		local ghostHum = ghost:FindFirstChildOfClass("Humanoid")
+		if ghostHum then
+			ghostHum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+		end
+		ghost.Parent = workspace
+	end
+
+	-- Hide my real character on my screen only (LocalTransparencyModifier never replicates)
+	local savedLTM = {}
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("BasePart") then
+			savedLTM[d] = d.LocalTransparencyModifier
+		end
+	end
+
+	local hold = RunService.RenderStepped:Connect(function()
+		camera.CFrame = savedCamCF
+		for part in pairs(savedLTM) do
+			if part.Parent then
+				part.LocalTransparencyModifier = 1
+			end
+		end
+	end)
+
+	return function()
+		hold:Disconnect()
+
+		for part, value in pairs(savedLTM) do
+			if part.Parent then
+				part.LocalTransparencyModifier = value
+			end
+		end
+
+		if ghost then
+			ghost:Destroy()
+		end
+
+		if savedCamType == Enum.CameraType.Scriptable then
+			camera.CameraType = Enum.CameraType.Custom
+		else
+			camera.CameraType = savedCamType
+		end
+	end
+end
+
+-- ULTRAKILL-style hit-stop: freeze everyone else (locally) + washed-out screen, then instant cut back
 local function hitStop()
 	if hitStopping then return end
 	hitStopping = true
@@ -186,31 +273,39 @@ local function hitStop()
 	local savedCFrames = {}
 	local savedTracks = {}
 
-	-- Freeze every player's character (client-side only)
+	-- Freeze every OTHER player's character on my screen only
 	for _, plr in ipairs(Players:GetPlayers()) do
-		local char = plr.Character
-		if char then
-			for _, d in ipairs(char:GetDescendants()) do
-				if d:IsA("BasePart") then
-					savedAnchored[d] = d.Anchored
-					savedCFrames[d] = d.CFrame
-					d.Anchored = true
+		if plr ~= player then
+			local char = plr.Character
+			if char then
+				for _, d in ipairs(char:GetDescendants()) do
+					if d:IsA("BasePart") then
+						savedAnchored[d] = d.Anchored
+						savedCFrames[d] = d.CFrame
+						d.Anchored = true
+					end
 				end
-			end
 
-			-- Pause animations too
-			local hum = char:FindFirstChildOfClass("Humanoid")
-			local animator = hum and hum:FindFirstChildOfClass("Animator")
-			if animator then
-				for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-					savedTracks[track] = track.Speed
-					track:AdjustSpeed(0)
+				-- Pause their animations on my screen too
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				local animator = hum and hum:FindFirstChildOfClass("Animator")
+				if animator then
+					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+						savedTracks[track] = track.Speed
+						track:AdjustSpeed(0)
+					end
 				end
 			end
 		end
 	end
 
-	-- Hold everyone in place in case network updates try to move them
+	-- Freeze myself on my screen only (camera + frozen copy)
+	local restoreSelf
+	if FREEZE_SELF_CLIENT_SIDE then
+		restoreSelf = freezeSelfClientSide()
+	end
+
+	-- Hold everyone else in place in case network updates try to move them
 	local hold = RunService.RenderStepped:Connect(function()
 		for part, cf in pairs(savedCFrames) do
 			if part.Parent then
@@ -241,6 +336,10 @@ local function hitStop()
 	washout.Enabled = false
 	if hitSound then
 		hitSound:Stop()
+	end
+
+	if restoreSelf then
+		restoreSelf()
 	end
 
 	hold:Disconnect()
