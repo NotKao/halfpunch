@@ -7,7 +7,7 @@ local SoundService = game:GetService("SoundService")
 local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 
-local SPEED = 160
+local SPEED = 30
 local LOCK_DIRECTION = false -- true = straight line, false = follows camera
 local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
 
