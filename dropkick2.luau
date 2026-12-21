@@ -1,0 +1,430 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local SPEED = 160
+local LOCK_DIRECTION = false -- true = straight line, false = follows camera
+local HOLD_TIME = 0.4        -- seconds to hold before the button can be dragged
+
+local AIM_FEET = true            -- both feet point forward
+local FOOT_FORWARD_AMOUNT = 1    -- 0 = hanging down, 1 = fully pointing forward
+local LEAN_BACK = true           -- torso leans back so the legs are in front
+local TORSO_LEAN_AMOUNT = 1      -- 0 = upright, 1 = fully leaned back
+local ALIGN_TORQUE = 20000       -- how strongly parts are steered
+local ALIGN_RESPONSIVENESS = 25  -- how fast they turn
+
+-- Hit-stop (freeze + washed-out screen, then instant cut back to normal)
+local HITSTOP_ENABLED = true
+local FREEZE_TIME = 0.6          -- seconds everyone is frozen and the screen is washed out
+local WASH_BRIGHTNESS = 0.5      -- higher = brighter
+local WASH_CONTRAST = -0.15      -- lower = flatter, more washed out
+local WASH_SATURATION = -0.1     -- lower = less color
+
+-- Sounds: your Roblox sound ID numbers (0 = no sound)
+local HIT_SOUND_ID = 81202220081219           -- plays when you hit a player (freeze starts)
+local RELEASE_SOUND_ID = 18694762392       -- plays when everything cuts back to normal
+local SOUND_VOLUME = 1
+
+local active = false
+local positionLocked = false
+local hitStopping = false
+local connection
+local touchConnections = {}
+local aligns = {}
+local direction = Vector3.zero
+
+local LEG_PARTS = {
+	"LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+	"RightUpperLeg", "RightLowerLeg", "RightFoot",
+	"Left Leg", "Right Leg", -- R6
+}
+
+local TORSO_PARTS = {
+	"UpperTorso", "LowerTorso", "Torso", -- R15 and R6
+}
+
+-- Sounds (client-side only)
+local function makeSound(id)
+	if id == 0 then return nil end
+
+	local sound = Instance.new("Sound")
+	sound.SoundId = "rbxassetid://" .. tostring(id)
+	sound.Volume = SOUND_VOLUME
+	sound.Looped = false
+	sound.Parent = SoundService
+	return sound
+end
+
+local hitSound = makeSound(HIT_SOUND_ID)
+local releaseSound = makeSound(RELEASE_SOUND_ID)
+
+-- GUI
+local gui = Instance.new("ScreenGui")
+gui.Name = "DropkickGui"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local button = Instance.new("TextButton")
+button.Name = "Dropkick"
+button.Text = "Dropkick"
+button.Size = UDim2.new(0, 64, 0, 64)
+button.Position = UDim2.new(1, -90, 0.5, -32)
+button.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+button.TextColor3 = Color3.new(1, 1, 1)
+button.TextScaled = true
+button.Font = Enum.Font.GothamBold
+button.AutoButtonColor = false
+button.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(1, 0) -- fully round
+corner.Parent = button
+
+local padding = Instance.new("UIPadding")
+padding.PaddingLeft = UDim.new(0, 8)
+padding.PaddingRight = UDim.new(0, 8)
+padding.PaddingTop = UDim.new(0, 8)
+padding.PaddingBottom = UDim.new(0, 8)
+padding.Parent = button
+
+-- Small lock button
+local lockButton = Instance.new("TextButton")
+lockButton.Name = "LockPosition"
+lockButton.Text = "🔓"
+lockButton.Size = UDim2.new(0, 26, 0, 26)
+lockButton.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+lockButton.TextColor3 = Color3.new(1, 1, 1)
+lockButton.TextScaled = true
+lockButton.Font = Enum.Font.GothamBold
+lockButton.AutoButtonColor = false
+lockButton.Parent = gui
+
+local lockCorner = Instance.new("UICorner")
+lockCorner.CornerRadius = UDim.new(1, 0)
+lockCorner.Parent = lockButton
+
+local lockPadding = Instance.new("UIPadding")
+lockPadding.PaddingLeft = UDim.new(0, 4)
+lockPadding.PaddingRight = UDim.new(0, 4)
+lockPadding.PaddingTop = UDim.new(0, 4)
+lockPadding.PaddingBottom = UDim.new(0, 4)
+lockPadding.Parent = lockButton
+
+-- Washout effect (only affects the 3D world, not GUI; client-side only)
+local washout = Instance.new("ColorCorrectionEffect")
+washout.Name = "DropkickWashout"
+washout.Brightness = WASH_BRIGHTNESS
+washout.Contrast = WASH_CONTRAST
+washout.Saturation = WASH_SATURATION
+washout.Enabled = false
+washout.Parent = Lighting
+
+-- Keep the lock button attached to Dropkick
+local function updateAttachedPositions()
+	local p = button.Position
+	lockButton.Position = UDim2.new(
+		p.X.Scale, p.X.Offset + 50,
+		p.Y.Scale, p.Y.Offset - 10
+	)
+end
+updateAttachedPositions()
+button:GetPropertyChangedSignal("Position"):Connect(updateAttachedPositions)
+
+lockButton.Activated:Connect(function()
+	positionLocked = not positionLocked
+	if positionLocked then
+		lockButton.Text = "🔒"
+		lockButton.BackgroundColor3 = Color3.fromRGB(70, 110, 170)
+	else
+		lockButton.Text = "🔓"
+		lockButton.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+	end
+end)
+
+-- ULTRAKILL-style hit-stop: freeze everyone + washed-out screen, then instant cut back
+local function hitStop()
+	if hitStopping then return end
+	hitStopping = true
+
+	local savedAnchored = {}
+	local savedCFrames = {}
+	local savedTracks = {}
+
+	-- Freeze every player's character (client-side only)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		local char = plr.Character
+		if char then
+			for _, d in ipairs(char:GetDescendants()) do
+				if d:IsA("BasePart") then
+					savedAnchored[d] = d.Anchored
+					savedCFrames[d] = d.CFrame
+					d.Anchored = true
+				end
+			end
+
+			-- Pause animations too
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			local animator = hum and hum:FindFirstChildOfClass("Animator")
+			if animator then
+				for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+					savedTracks[track] = track.Speed
+					track:AdjustSpeed(0)
+				end
+			end
+		end
+	end
+
+	-- Hold everyone in place in case network updates try to move them
+	local hold = RunService.RenderStepped:Connect(function()
+		for part, cf in pairs(savedCFrames) do
+			if part.Parent then
+				part.CFrame = cf
+			end
+		end
+	end)
+
+	-- Washout and the hit sound start at the same moment as the freeze
+	washout.Enabled = true
+	if hitSound then
+		hitSound:Play()
+	end
+
+	task.wait(FREEZE_TIME)
+
+	-- Instant cut back to normal: screen and everyone unfreeze together
+	washout.Enabled = false
+	if releaseSound then
+		releaseSound:Play()
+	end
+
+	hold:Disconnect()
+	for part, wasAnchored in pairs(savedAnchored) do
+		if part.Parent then
+			part.Anchored = wasAnchored
+		end
+	end
+	for track, speed in pairs(savedTracks) do
+		pcall(function()
+			track:AdjustSpeed(speed)
+		end)
+	end
+
+	hitStopping = false
+end
+
+-- Full "legs forward, body leaned back" orientation along `dir`
+local function forwardOrientation(dir)
+	local right = dir:Cross(Vector3.yAxis)
+	if right.Magnitude < 0.05 then
+		right = camera.CFrame.RightVector
+	end
+	right = right.Unit
+	local upRef = right:Cross(dir)
+	return CFrame.fromMatrix(Vector3.zero, right, -dir, -upRef)
+end
+
+local function clearAligns()
+	for _, obj in ipairs(aligns) do
+		obj:Destroy()
+	end
+	table.clear(aligns)
+end
+
+local function stop()
+	active = false
+	button.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+
+	if connection then
+		connection:Disconnect()
+		connection = nil
+	end
+
+	for _, c in ipairs(touchConnections) do
+		c:Disconnect()
+	end
+	table.clear(touchConnections)
+
+	clearAligns()
+end
+
+local function hookTouch(part)
+	if not part:IsA("BasePart") then return end
+
+	table.insert(touchConnections, part.Touched:Connect(function(hit)
+		if not active then return end
+
+		local model = hit:FindFirstAncestorOfClass("Model")
+		local otherPlayer = model and Players:GetPlayerFromCharacter(model)
+
+		if otherPlayer and otherPlayer ~= player then
+			stop()
+			if HITSTOP_ENABLED then
+				task.spawn(hitStop)
+			end
+		end
+	end))
+end
+
+local function createAlign(part)
+	local att = Instance.new("Attachment")
+	att.Name = "DropkickAimAttachment"
+	att.Parent = part
+
+	local align = Instance.new("AlignOrientation")
+	align.Name = "DropkickAim"
+	align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	align.Attachment0 = att
+	align.RigidityEnabled = false
+	align.MaxTorque = ALIGN_TORQUE
+	align.Responsiveness = ALIGN_RESPONSIVENESS
+	align.Parent = part
+
+	table.insert(aligns, att)
+	table.insert(aligns, align)
+	return align
+end
+
+local function start()
+	local char = player.Character
+	if not (char and char:FindFirstChild("HumanoidRootPart")) then return end
+
+	active = true
+	button.BackgroundColor3 = Color3.fromRGB(50, 180, 80)
+	direction = camera.CFrame.LookVector
+
+	-- Stop when any part of my character touches another player
+	for _, part in ipairs(char:GetDescendants()) do
+		hookTouch(part)
+	end
+	table.insert(touchConnections, char.DescendantAdded:Connect(hookTouch))
+
+	-- Steer the legs forward and lean the torso back
+	local legAligns = {}
+	local torsoAligns = {}
+
+	if AIM_FEET then
+		for _, name in ipairs(LEG_PARTS) do
+			local part = char:FindFirstChild(name)
+			if part and part:IsA("BasePart") then
+				table.insert(legAligns, createAlign(part))
+			end
+		end
+	end
+
+	if LEAN_BACK then
+		for _, name in ipairs(TORSO_PARTS) do
+			local part = char:FindFirstChild(name)
+			if part and part:IsA("BasePart") then
+				table.insert(torsoAligns, createAlign(part))
+			end
+		end
+	end
+
+	connection = RunService.Heartbeat:Connect(function()
+		local character = player.Character
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not root then
+			stop()
+			return
+		end
+
+		local dir = LOCK_DIRECTION and direction or camera.CFrame.LookVector
+		root.AssemblyLinearVelocity = dir * SPEED
+
+		local full = forwardOrientation(dir)
+
+		if #legAligns > 0 then
+			local legCF = CFrame.new():Lerp(full, FOOT_FORWARD_AMOUNT)
+			for _, align in ipairs(legAligns) do
+				if align.Parent then
+					align.CFrame = legCF
+				end
+			end
+		end
+
+		if #torsoAligns > 0 then
+			local torsoCF = CFrame.new():Lerp(full, TORSO_LEAN_AMOUNT)
+			for _, align in ipairs(torsoAligns) do
+				if align.Parent then
+					align.CFrame = torsoCF
+				end
+			end
+		end
+	end)
+end
+
+-- Press-and-hold to drag (when unlocked), quick tap to toggle
+local pressing = false
+local holdReady = false
+local cancelled = false
+local pressId = 0
+local dragInput, dragStart, startPos
+
+button.InputBegan:Connect(function(input)
+	if input.UserInputType ~= Enum.UserInputType.Touch
+		and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+		return
+	end
+
+	pressing = true
+	holdReady = false
+	cancelled = false
+	dragInput = input
+	dragStart = input.Position
+	startPos = button.Position
+
+	pressId += 1
+	local myId = pressId
+
+	-- Dragging is only possible while the position is unlocked
+	if not positionLocked then
+		task.delay(HOLD_TIME, function()
+			if pressing and pressId == myId and not cancelled and not positionLocked then
+				holdReady = true
+				button.BackgroundTransparency = 0.4 -- shows it's ready to drag
+			end
+		end)
+	end
+
+	input.Changed:Connect(function()
+		if input.UserInputState == Enum.UserInputState.End then
+			pressing = false
+			button.BackgroundTransparency = 0
+
+			-- Only a quick, still tap toggles
+			if not holdReady and not cancelled then
+				if active then stop() else start() end
+			end
+			holdReady = false
+		end
+	end)
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not pressing or input ~= dragInput then return end
+
+	local delta = input.Position - dragStart
+
+	if not holdReady then
+		-- Moved before the hold finished (or locked): ignore this press entirely
+		if delta.Magnitude > 8 then
+			cancelled = true
+		end
+		return
+	end
+
+	button.Position = UDim2.new(
+		startPos.X.Scale, startPos.X.Offset + delta.X,
+		startPos.Y.Scale, startPos.Y.Offset + delta.Y
+	)
+end)
+
+-- Reset on respawn
+player.CharacterAdded:Connect(function()
+	stop()
+end)
